@@ -145,9 +145,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             # Check daily download limit for non-admin users (exempting admins)
             is_admin = database.is_admin(user_id)
             if not is_admin:
-                limit_days = getattr(config, 'LIMIT_DAYS', 2)
-                daily_count = database.get_user_daily_download_count(user_id, days=limit_days)
-                daily_limit = getattr(config, 'DAILY_LIMIT', 1)
+                mapping_info = database.get_mapping_info(lecture["source_chat_id"])
+                if mapping_info and mapping_info.get("lecture_limit") is not None:
+                    daily_limit = mapping_info["lecture_limit"]
+                else:
+                    daily_limit = getattr(config, 'DAILY_LIMIT', 1)
+                if mapping_info and mapping_info.get("limit_days") is not None:
+                    limit_days = mapping_info["limit_days"]
+                else:
+                    limit_days = getattr(config, 'LIMIT_DAYS', 2)
+                daily_count = database.get_user_daily_download_count(
+                    user_id,
+                    days=limit_days,
+                    source_chat_id=lecture["source_chat_id"]
+                )
                 if daily_count >= daily_limit:
                     logger.info(f"User {user_id} blocked: limit ({daily_limit} per {limit_days} day(s)) reached")
                     if limit_days == 1:
@@ -230,7 +241,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     
     if is_admin_user:
         help_text += "🔑 **Admin Commands:**\n"
-        help_text += "• `/add_mapping <source_id> <dest_id>` - Link channel A to B (and index existing content)\n"
+        help_text += "• `/add_mapping <source_id> <dest_id> [limit] [days]` - Link channel A to B (optional lecture limit)\n"
         help_text += "• `/index_channel <source_id> [start_msg_id]` - Index pre-existing lectures/PDFs\n"
         help_text += "• `/remove_mapping <source_id>` - Remove channel link\n"
         help_text += "• `/add_user <user_id> <days>` - Add/renew subscriber\n"
@@ -398,8 +409,9 @@ async def add_mapping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         
     if len(context.args) < 2:
         await update.message.reply_text(
-            "⚠️ **Usage:** `/add_mapping <source_channel_id> <destination_channel_id>`\n"
-            "Example: `/add_mapping -1001234567890 -10009876543210`",
+            "⚠️ **Usage:** `/add_mapping <source_channel_id> <destination_channel_id> [lecture_limit] [days]`\n"
+            "Example: `/add_mapping -1001234567890 -10009876543210 2` (2 lectures)\n"
+            "Or with days: `/add_mapping -1001234567890 -10009876543210 2 1` (2 lectures per 1 day)",
             parse_mode="Markdown"
         )
         return
@@ -411,17 +423,43 @@ async def add_mapping(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except ValueError:
         await update.message.reply_text("❌ Invalid Channel IDs. They must be numbers starting with `-100`.")
         return
+
+    lecture_limit = None
+    limit_days = None
+    if len(context.args) >= 3:
+        try:
+            lecture_limit = int(context.args[2])
+            if lecture_limit < 1:
+                await update.message.reply_text("❌ Lecture limit must be 1 or greater.")
+                return
+        except ValueError:
+            await update.message.reply_text("❌ Invalid lecture limit. It must be a whole number (e.g., `1`, `2`, `5`).", parse_mode="Markdown")
+            return
+
+    if len(context.args) >= 4:
+        try:
+            limit_days = int(context.args[3])
+            if limit_days < 1:
+                await update.message.reply_text("❌ Limit days must be 1 or greater.")
+                return
+        except ValueError:
+            await update.message.reply_text("❌ Invalid days value. It must be a whole number (e.g., `1`, `2`).", parse_mode="Markdown")
+            return
         
-    success = database.add_mapping(source_id, dest_id)
+    success = database.add_mapping(source_id, dest_id, lecture_limit=lecture_limit, limit_days=limit_days)
     if success:
+        eff_limit = lecture_limit if lecture_limit is not None else getattr(config, 'DAILY_LIMIT', 1)
+        eff_days = limit_days if limit_days is not None else getattr(config, 'LIMIT_DAYS', 2)
+        limit_label = f"`{eff_limit}` lecture(s) / `{eff_days}` day(s)" + (" *(custom)*" if lecture_limit is not None or limit_days is not None else " *(default)*")
         await update.message.reply_text(
             f"✅ **Channel Link Added!**\n\n"
             f"📢 **Source A:** `{source_id}`\n"
-            f"📖 **Index B:** `{dest_id}`\n\n"
+            f"📖 **Index B:** `{dest_id}`\n"
+            f"🎯 **Lecture Limit:** {limit_label}\n\n"
             f"🔄 **Auto-indexing of pre-existing lectures & PDFs is starting now...**",
             parse_mode="Markdown"
         )
-        logger.info(f"Admin {user_id} added mapping: {source_id} -> {dest_id}")
+        logger.info(f"Admin {user_id} added mapping: {source_id} -> {dest_id} (limit={lecture_limit}, days={limit_days})")
         
         # Trigger background task to scan and index pre-existing channel messages
         asyncio.create_task(index_channel_messages(context, update.effective_chat.id, source_id, dest_id))
@@ -661,7 +699,9 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     mapping_list_str = ""
     if mappings:
         for idx, m in enumerate(mappings, 1):
-            mapping_list_str += f"{idx}. `{m['source_channel_id']}` ➡️ `{m['destination_channel_id']}`\n"
+            m_limit = m["lecture_limit"] if m.get("lecture_limit") is not None else getattr(config, 'DAILY_LIMIT', 1)
+            m_days = m["limit_days"] if m.get("limit_days") is not None else getattr(config, 'LIMIT_DAYS', 2)
+            mapping_list_str += f"{idx}. `{m['source_channel_id']}` ➡️ `{m['destination_channel_id']}` (Limit: `{m_limit}` / `{m_days}` day(s))\n"
     else:
         mapping_list_str = "*No mappings configured yet. Use /add_mapping to add mappings.*\n"
         

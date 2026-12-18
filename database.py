@@ -35,9 +35,20 @@ def init_db():
             CREATE TABLE IF NOT EXISTS channel_mappings (
                 source_channel_id INTEGER PRIMARY KEY,
                 destination_channel_id INTEGER NOT NULL,
+                lecture_limit INTEGER DEFAULT NULL,
+                limit_days INTEGER DEFAULT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        # Migrate existing channel_mappings table if limit columns are missing
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(channel_mappings)").fetchall()
+        }
+        if "lecture_limit" not in existing_cols:
+            conn.execute("ALTER TABLE channel_mappings ADD COLUMN lecture_limit INTEGER DEFAULT NULL")
+        if "limit_days" not in existing_cols:
+            conn.execute("ALTER TABLE channel_mappings ADD COLUMN limit_days INTEGER DEFAULT NULL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS downloads (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -131,12 +142,16 @@ def get_setting(key: str, default=None) -> str:
         logger.error(f"Error getting setting {key}: {e}")
         return default
 
-def add_mapping(source_id: int, dest_id: int) -> bool:
+def add_mapping(source_id: int, dest_id: int, lecture_limit: int = None, limit_days: int = None) -> bool:
     try:
         with get_db_connection() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO channel_mappings (source_channel_id, destination_channel_id) VALUES (?, ?)",
-                (source_id, dest_id)
+                """
+                INSERT OR REPLACE INTO channel_mappings
+                (source_channel_id, destination_channel_id, lecture_limit, limit_days)
+                VALUES (?, ?, ?, ?)
+                """,
+                (source_id, dest_id, lecture_limit, limit_days)
             )
             conn.commit()
         return True
@@ -155,24 +170,35 @@ def remove_mapping(source_id: int) -> bool:
         logger.error(f"Error removing mapping for source {source_id}: {e}")
         return False
 
-def get_mapping(source_id: int) -> int:
+def get_mapping_info(source_id: int):
     try:
         with get_db_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT destination_channel_id FROM channel_mappings WHERE source_channel_id = ?", (source_id,))
+            cursor.execute(
+                "SELECT destination_channel_id, lecture_limit, limit_days FROM channel_mappings WHERE source_channel_id = ?",
+                (source_id,)
+            )
             row = cursor.fetchone()
             if row:
-                return int(row["destination_channel_id"])
+                return dict(row)
             return None
     except Exception as e:
-        logger.error(f"Error getting mapping for source {source_id}: {e}")
+        logger.error(f"Error getting mapping info for source {source_id}: {e}")
         return None
+
+def get_mapping(source_id: int) -> int:
+    info = get_mapping_info(source_id)
+    if info:
+        return int(info["destination_channel_id"])
+    return None
 
 def list_mappings() -> list:
     try:
         with get_db_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT source_channel_id, destination_channel_id, created_at FROM channel_mappings ORDER BY created_at DESC")
+            cursor.execute(
+                "SELECT source_channel_id, destination_channel_id, lecture_limit, limit_days, created_at FROM channel_mappings ORDER BY created_at DESC"
+            )
             return [dict(row) for row in cursor.fetchall()]
     except Exception as e:
         logger.error(f"Error listing channel mappings: {e}")
@@ -207,18 +233,29 @@ def get_last_ist_2am_cutoff_utc(days: int = 1) -> str:
     cutoff_utc = cutoff_ist.astimezone(datetime.timezone.utc)
     return cutoff_utc.strftime("%Y-%m-%d %H:%M:%S")
 
-def get_user_daily_download_count(user_id: int, days: int = None) -> int:
+def get_user_daily_download_count(user_id: int, days: int = None, source_chat_id: int = None) -> int:
     try:
         if days is None:
             days = getattr(config, "LIMIT_DAYS", 1)
         cutoff_utc_str = get_last_ist_2am_cutoff_utc(days=days)
         with get_db_connection() as conn:
             cursor = conn.cursor()
-            # Count downloads recorded since the cutoff
-            cursor.execute(
-                "SELECT COUNT(*) as count FROM downloads WHERE user_id = ? AND downloaded_at >= ?",
-                (user_id, cutoff_utc_str)
-            )
+            if source_chat_id is not None:
+                cursor.execute(
+                    """
+                    SELECT COUNT(*) as count
+                    FROM downloads d
+                    JOIN lectures l ON d.file_code = l.file_code
+                    WHERE d.user_id = ? AND l.source_chat_id = ? AND d.downloaded_at >= ?
+                    """,
+                    (user_id, source_chat_id, cutoff_utc_str)
+                )
+            else:
+                # Count downloads recorded since the cutoff
+                cursor.execute(
+                    "SELECT COUNT(*) as count FROM downloads WHERE user_id = ? AND downloaded_at >= ?",
+                    (user_id, cutoff_utc_str)
+                )
             row = cursor.fetchone()
             if row:
                 return int(row["count"])
